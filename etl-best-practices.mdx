@@ -1,0 +1,834 @@
+# ETL Best Practices & Design Patterns
+
+## Overview
+
+This guide covers battle-tested best practices, design patterns, and anti-patterns to help you build production-grade ETL pipelines that are reliable, performant, and maintainable.
+
+## 1. Data Quality Framework
+
+### Quality Dimensions
+
+```mermaid
+mindmap
+    root((Data Quality))
+        Accuracy
+            Schema validation
+            Data type checks
+            Range validation
+            Format verification
+        Completeness
+            Null checks
+            Required fields
+            Referential integrity
+        Consistency
+            Cross-source reconciliation
+            Business rule validation
+            Duplicate detection
+        Timeliness
+            Data freshness
+            SLA compliance
+            Latency monitoring
+        Validity
+            Domain validation
+            Pattern matching
+            Lookup verification
+        Uniqueness
+            Primary key checks
+            Duplicate detection
+            Identity resolution
+```
+
+### Quality Gates Architecture
+
+```mermaid
+flowchart LR
+    subgraph Extract
+        E[Extract Data]
+    end
+
+    subgraph Quality["Quality Gates"]
+        Q1{Schema<br/>Valid?}
+        Q2{Data Types<br/>Valid?}
+        Q3{Business Rules<br/>Valid?}
+        Q4{Completeness<br/>Check}
+    end
+
+    subgraph Actions
+        Pass[Load to Target]
+        Quarantine[Quarantine Table]
+        Reject[Reject & Alert]
+    end
+
+    E --> Q1
+    Q1 -->|No| Reject
+    Q1 -->|Yes| Q2
+    Q2 -->|No| Quarantine
+    Q2 -->|Yes| Q3
+    Q3 -->|No| Quarantine
+    Q3 -->|Yes| Q4
+    Q4 -->|Pass| Pass
+    Q4 -->|Fail| Quarantine
+
+    style Quality fill:#fff3e0,stroke:#e65100,stroke-width:3px
+    style Pass fill:#c8e6c9,stroke:#2e7d32,stroke-width:2px
+    style Reject fill:#ffcdd2,stroke:#c62828,stroke-width:2px
+    style Quarantine fill:#fff9c4,stroke:#f57f17,stroke-width:2px
+```
+
+### Implementation Example
+
+```python
+class DataQualityChecker:
+    def __init__(self, rules_config):
+        self.rules = rules_config
+        self.quality_metrics = []
+
+    def validate_schema(self, df, expected_schema):
+        """Validate DataFrame schema matches expectations"""
+        actual_cols = set(df.columns)
+        expected_cols = set(expected_schema.keys())
+
+        missing_cols = expected_cols - actual_cols
+        extra_cols = actual_cols - expected_cols
+
+        if missing_cols or extra_cols:
+            return False, f"Missing: {missing_cols}, Extra: {extra_cols}"
+        return True, "Schema valid"
+
+    def validate_data_types(self, df, type_mapping):
+        """Ensure data types are correct"""
+        errors = []
+        for col, expected_type in type_mapping.items():
+            if df[col].dtype != expected_type:
+                errors.append(f"{col}: expected {expected_type}, got {df[col].dtype}")
+
+        return len(errors) == 0, errors
+
+    def check_nulls(self, df, non_null_columns):
+        """Check for null values in required columns"""
+        null_counts = df[non_null_columns].isnull().sum()
+        violations = null_counts[null_counts > 0]
+
+        return len(violations) == 0, violations.to_dict()
+
+    def check_range(self, df, column, min_val, max_val):
+        """Validate numeric ranges"""
+        out_of_range = df[(df[column] < min_val) | (df[column] > max_val)]
+        return len(out_of_range) == 0, len(out_of_range)
+
+    def check_duplicates(self, df, key_columns):
+        """Detect duplicate records"""
+        duplicates = df[df.duplicated(subset=key_columns, keep=False)]
+        return len(duplicates) == 0, duplicates
+
+    def generate_quality_report(self):
+        """Generate comprehensive quality report"""
+        return {
+            'timestamp': datetime.now(),
+            'total_checks': len(self.quality_metrics),
+            'passed': sum(1 for m in self.quality_metrics if m['passed']),
+            'failed': sum(1 for m in self.quality_metrics if not m['passed']),
+            'details': self.quality_metrics
+        }
+```
+
+## 2. Error Handling Strategies
+
+### Error Handling Pyramid
+
+```mermaid
+graph TB
+    subgraph Level1["Level 1: Prevention"]
+        L1A[Input Validation]
+        L1B[Schema Enforcement]
+        L1C[Type Checking]
+    end
+
+    subgraph Level2["Level 2: Detection"]
+        L2A[Data Quality Checks]
+        L2B[Business Rule Validation]
+        L2C[Anomaly Detection]
+    end
+
+    subgraph Level3["Level 3: Isolation"]
+        L3A[Quarantine Tables]
+        L3B[Dead Letter Queues]
+        L3C[Error Logging]
+    end
+
+    subgraph Level4["Level 4: Recovery"]
+        L4A[Retry Logic]
+        L4B[Fallback Mechanisms]
+        L4C[Manual Review Process]
+    end
+
+    subgraph Level5["Level 5: Learning"]
+        L5A[Root Cause Analysis]
+        L5B[Pattern Recognition]
+        L5C[Process Improvement]
+    end
+
+    L1A & L1B & L1C --> L2A & L2B & L2C
+    L2A & L2B & L2C --> L3A & L3B & L3C
+    L3A & L3B & L3C --> L4A & L4B & L4C
+    L4A & L4B & L4C --> L5A & L5B & L5C
+
+    style Level1 fill:#c8e6c9,stroke:#2e7d32,stroke-width:2px
+    style Level2 fill:#bbdefb,stroke:#1976d2,stroke-width:2px
+    style Level3 fill:#fff9c4,stroke:#f57f17,stroke-width:2px
+    style Level4 fill:#ffe0b2,stroke:#e65100,stroke-width:2px
+    style Level5 fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+```
+
+### Retry Strategy Pattern
+
+```mermaid
+sequenceDiagram
+    participant ETL as ETL Job
+    participant Source as Source System
+    participant Log as Error Log
+    participant Alert as Alert System
+
+    ETL->>Source: Request Data
+    Source-->>ETL: Connection Failed
+
+    loop Retry with Backoff
+        Note over ETL: Wait (2^attempt seconds)
+        ETL->>Source: Retry Request
+        alt Success
+            Source-->>ETL: Data Retrieved
+            Note over ETL: Continue Processing
+        else Still Failing
+            Note over ETL: Increment Attempt
+        end
+    end
+
+    alt Max Retries Exceeded
+        ETL->>Log: Log Fatal Error
+        ETL->>Alert: Send Alert
+        Note over ETL: Mark Job as Failed
+    end
+```
+
+### Error Handling Code Pattern
+
+```python
+import time
+from functools import wraps
+
+def retry_with_backoff(max_retries=3, backoff_factor=2):
+    """Decorator for retry logic with exponential backoff"""
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            retries = 0
+            while retries < max_retries:
+                try:
+                    return func(*args, **kwargs)
+                except Exception as e:
+                    retries += 1
+                    if retries >= max_retries:
+                        logger.error(f"Max retries exceeded for {func.__name__}: {e}")
+                        raise
+                    wait_time = backoff_factor ** retries
+                    logger.warning(f"Retry {retries}/{max_retries} after {wait_time}s: {e}")
+                    time.sleep(wait_time)
+        return wrapper
+    return decorator
+
+class ETLErrorHandler:
+    def __init__(self, quarantine_table, error_log_table):
+        self.quarantine = quarantine_table
+        self.error_log = error_log_table
+
+    def handle_record_error(self, record, error, context):
+        """Handle individual record errors"""
+        error_record = {
+            'original_data': json.dumps(record),
+            'error_message': str(error),
+            'error_type': type(error).__name__,
+            'job_name': context['job_name'],
+            'timestamp': datetime.now(),
+            'stack_trace': traceback.format_exc()
+        }
+
+        # Move to quarantine
+        self.quarantine.insert(error_record)
+
+        # Log error
+        self.error_log.insert({
+            'job_id': context['job_id'],
+            'error_count': 1,
+            'error_type': type(error).__name__
+        })
+
+    def should_stop_job(self, error_threshold=0.05):
+        """Determine if job should stop based on error rate"""
+        total_records = self.get_processed_count()
+        error_count = self.error_log.count()
+
+        error_rate = error_count / total_records if total_records > 0 else 0
+        return error_rate > error_threshold
+```
+
+## 3. Performance Optimization
+
+### Performance Optimization Strategies
+
+```mermaid
+graph TB
+    subgraph Extraction["Extraction Optimization"]
+        E1[Parallel Reads]
+        E2[Incremental Extraction]
+        E3[Partition Pruning]
+        E4[Column Selection]
+    end
+
+    subgraph Transformation["Transformation Optimization"]
+        T1[Vectorized Operations]
+        T2[Avoid Row-by-Row]
+        T3[Filter Early]
+        T4[Use Broadcast Joins]
+    end
+
+    subgraph Loading["Loading Optimization"]
+        L1[Bulk Inserts]
+        L2[Batch Processing]
+        L3[Disable Indexes During Load]
+        L4[Parallel Writes]
+    end
+
+    subgraph Infrastructure["Infrastructure"]
+        I1[Vertical Scaling]
+        I2[Horizontal Scaling]
+        I3[Resource Allocation]
+        I4[Caching]
+    end
+
+    style Extraction fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    style Transformation fill:#fff3e0,stroke:#e65100,stroke-width:2px
+    style Loading fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
+    style Infrastructure fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+```
+
+### Partitioning Strategy
+
+```mermaid
+graph LR
+    subgraph Source["Source Data (10M rows)"]
+        S[Full Dataset]
+    end
+
+    subgraph Partitioned["Partitioned Processing"]
+        P1[Partition 1<br/>2022-01]
+        P2[Partition 2<br/>2022-02]
+        P3[Partition 3<br/>2022-03]
+        P4[Partition 4<br/>2022-04]
+        P5[Partition N<br/>2024-10]
+    end
+
+    subgraph Parallel["Parallel Execution"]
+        W1[Worker 1]
+        W2[Worker 2]
+        W3[Worker 3]
+        W4[Worker 4]
+        W5[Worker N]
+    end
+
+    subgraph Target
+        T[(Target Table)]
+    end
+
+    S --> P1 & P2 & P3 & P4 & P5
+    P1 --> W1
+    P2 --> W2
+    P3 --> W3
+    P4 --> W4
+    P5 --> W5
+    W1 & W2 & W3 & W4 & W5 --> T
+
+    style Parallel fill:#c8e6c9,stroke:#2e7d32,stroke-width:2px
+```
+
+### Performance Anti-Patterns
+
+```python
+# ❌ ANTI-PATTERN: Row-by-row processing
+for index, row in df.iterrows():
+    df.at[index, 'new_col'] = row['col1'] * row['col2']
+
+# ✅ BEST PRACTICE: Vectorized operations
+df['new_col'] = df['col1'] * df['col2']
+
+# ❌ ANTI-PATTERN: Multiple small queries
+for id in customer_ids:
+    query = f"SELECT * FROM orders WHERE customer_id = {id}"
+    results = execute_query(query)
+
+# ✅ BEST PRACTICE: Single bulk query
+ids = ','.join(str(id) for id in customer_ids)
+query = f"SELECT * FROM orders WHERE customer_id IN ({ids})"
+results = execute_query(query)
+
+# ❌ ANTI-PATTERN: Reading entire file into memory
+with open('large_file.csv', 'r') as f:
+    data = f.read()  # Could cause OOM
+
+# ✅ BEST PRACTICE: Chunked reading
+for chunk in pd.read_csv('large_file.csv', chunksize=10000):
+    process_chunk(chunk)
+```
+
+## 4. Incremental Processing Patterns
+
+### Change Data Capture Flow
+
+```mermaid
+sequenceDiagram
+    participant Source as Source DB
+    participant CDC as CDC Tool
+    participant Stream as Event Stream
+    participant ETL as ETL Process
+    participant Target as Target DW
+
+    loop Continuous Capture
+        Source->>CDC: Transactions occur
+        CDC->>CDC: Read transaction log
+        CDC->>Stream: Publish change events
+    end
+
+    loop Micro-batch Processing
+        Stream->>ETL: Consume events
+        ETL->>ETL: Transform changes
+        ETL->>Target: Apply changes (Upsert)
+        Target->>Target: Update modified_date
+    end
+
+    Note over Source,Target: Near real-time synchronization
+```
+
+### Watermark Pattern
+
+```mermaid
+graph TB
+    subgraph Watermark["High Watermark Tracking"]
+        W1[(Watermark Table)]
+        W2[Last Processed:<br/>2024-10-25 10:00:00]
+    end
+
+    subgraph Source["Source Query"]
+        Q[SELECT * FROM source<br/>WHERE modified_date > '2024-10-25 10:00:00'<br/>AND modified_date <= '2024-10-25 11:00:00']
+    end
+
+    subgraph Process
+        P[Process Records]
+    end
+
+    subgraph Update["Update Watermark"]
+        U[UPDATE watermark<br/>SET last_processed = '2024-10-25 11:00:00']
+    end
+
+    W1 --> W2
+    W2 --> Q
+    Q --> P
+    P --> U
+    U --> W1
+
+    style Watermark fill:#fff9c4,stroke:#f57f17,stroke-width:2px
+```
+
+### Implementation
+
+```sql
+-- Watermark table
+CREATE TABLE etl_watermark (
+    source_table VARCHAR(100) PRIMARY KEY,
+    last_processed_timestamp TIMESTAMP,
+    last_processed_id BIGINT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Incremental extraction query
+WITH watermark AS (
+    SELECT last_processed_timestamp, last_processed_id
+    FROM etl_watermark
+    WHERE source_table = 'customers'
+)
+SELECT *
+FROM source.customers
+WHERE modified_date > (SELECT last_processed_timestamp FROM watermark)
+   OR (modified_date = (SELECT last_processed_timestamp FROM watermark)
+       AND id > (SELECT last_processed_id FROM watermark))
+ORDER BY modified_date, id
+LIMIT 100000;
+
+-- Update watermark
+UPDATE etl_watermark
+SET last_processed_timestamp = :max_timestamp,
+    last_processed_id = :max_id,
+    updated_at = CURRENT_TIMESTAMP
+WHERE source_table = 'customers';
+```
+
+## 5. Testing Strategy
+
+### Testing Pyramid for ETL
+
+```mermaid
+graph TB
+    subgraph Pyramid["ETL Testing Pyramid"]
+        direction TB
+        L1[E2E Tests<br/>10%]
+        L2[Integration Tests<br/>30%]
+        L3[Unit Tests<br/>60%]
+
+        L3 --> L2 --> L1
+    end
+
+    subgraph Unit["Unit Tests"]
+        U1[Transformation Logic]
+        U2[Data Quality Rules]
+        U3[Helper Functions]
+    end
+
+    subgraph Integration["Integration Tests"]
+        I1[Database Connectivity]
+        I2[API Integrations]
+        I3[File Processing]
+    end
+
+    subgraph E2E["End-to-End Tests"]
+        E1[Full Pipeline]
+        E2[Data Validation]
+        E3[Performance Testing]
+    end
+
+    L3 -.-> U1 & U2 & U3
+    L2 -.-> I1 & I2 & I3
+    L1 -.-> E1 & E2 & E3
+
+    style Pyramid fill:#e8eaf6,stroke:#3f51b5,stroke-width:3px
+```
+
+### Test Data Strategy
+
+```python
+import pytest
+import pandas as pd
+from datetime import datetime
+
+class TestCustomerETL:
+    @pytest.fixture
+    def sample_source_data(self):
+        """Create test data that mimics source"""
+        return pd.DataFrame({
+            'customer_id': [1, 2, 3, 4],
+            'name': ['John Doe', 'Jane Smith', None, 'Bob Johnson'],
+            'email': ['john@example.com', 'invalid-email', 'bob@example.com', 'alice@example.com'],
+            'created_date': ['2024-01-01', '2024-01-02', '2024-01-03', '2024-01-04'],
+            'status': ['active', 'active', 'inactive', 'unknown']
+        })
+
+    def test_email_validation(self, sample_source_data):
+        """Test email validation logic"""
+        result = validate_emails(sample_source_data)
+        assert result['is_valid'].sum() == 3
+        assert not result[result['email'] == 'invalid-email']['is_valid'].iloc[0]
+
+    def test_null_handling(self, sample_source_data):
+        """Test null value handling"""
+        result = handle_nulls(sample_source_data)
+        assert result['name'].isnull().sum() == 0
+
+    def test_status_standardization(self, sample_source_data):
+        """Test status field standardization"""
+        result = standardize_status(sample_source_data)
+        assert all(result['status'].isin(['ACTIVE', 'INACTIVE', 'UNKNOWN']))
+
+    def test_data_quality_threshold(self, sample_source_data):
+        """Test that data quality meets minimum threshold"""
+        quality_score = calculate_quality_score(sample_source_data)
+        assert quality_score > 0.80, "Data quality below 80% threshold"
+
+    @pytest.mark.integration
+    def test_database_connection(self):
+        """Test database connectivity"""
+        with get_db_connection() as conn:
+            result = conn.execute("SELECT 1").fetchone()
+            assert result[0] == 1
+
+    @pytest.mark.e2e
+    def test_full_pipeline(self, sample_source_data):
+        """Test complete ETL pipeline"""
+        # Extract
+        extracted = extract_data(sample_source_data)
+        assert len(extracted) > 0
+
+        # Transform
+        transformed = transform_data(extracted)
+        assert len(transformed) <= len(extracted)
+
+        # Load
+        loaded_count = load_data(transformed)
+        assert loaded_count == len(transformed)
+```
+
+## 6. Monitoring & Observability
+
+### Observability Architecture
+
+```mermaid
+graph TB
+    subgraph ETL["ETL Pipeline"]
+        E[Extract]
+        T[Transform]
+        L[Load]
+        E --> T --> L
+    end
+
+    subgraph Metrics["Metrics Collection"]
+        M1[Record Counts]
+        M2[Processing Time]
+        M3[Error Rates]
+        M4[Data Quality Scores]
+    end
+
+    subgraph Logs["Centralized Logging"]
+        L1[Application Logs]
+        L2[Error Logs]
+        L3[Audit Logs]
+    end
+
+    subgraph Traces["Distributed Tracing"]
+        T1[Request ID]
+        T2[Span Tracking]
+        T3[Performance Profiling]
+    end
+
+    subgraph Alerts["Alerting"]
+        A1[SLA Violations]
+        A2[Error Thresholds]
+        A3[Data Anomalies]
+    end
+
+    subgraph Dashboards
+        D1[Real-time Monitoring]
+        D2[Historical Trends]
+        D3[SLA Compliance]
+    end
+
+    ETL --> Metrics & Logs & Traces
+    Metrics & Logs & Traces --> Alerts
+    Metrics & Logs --> Dashboards
+
+    style ETL fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    style Alerts fill:#ffcdd2,stroke:#c62828,stroke-width:2px
+    style Dashboards fill:#c8e6c9,stroke:#2e7d32,stroke-width:2px
+```
+
+### Key Metrics to Track
+
+```mermaid
+graph LR
+    subgraph Performance["Performance Metrics"]
+        P1[Job Duration]
+        P2[Records/Second]
+        P3[CPU Utilization]
+        P4[Memory Usage]
+    end
+
+    subgraph Quality["Quality Metrics"]
+        Q1[Success Rate]
+        Q2[Error Rate]
+        Q3[Data Quality Score]
+        Q4[Completeness %]
+    end
+
+    subgraph Business["Business Metrics"]
+        B1[Data Freshness]
+        B2[SLA Compliance]
+        B3[Cost per Record]
+        B4[Business Value Delivered]
+    end
+
+    style Performance fill:#bbdefb,stroke:#1976d2,stroke-width:2px
+    style Quality fill:#fff9c4,stroke:#f57f17,stroke-width:2px
+    style Business fill:#c8e6c9,stroke:#2e7d32,stroke-width:2px
+```
+
+## 7. Security Best Practices
+
+### Security Layers
+
+```mermaid
+graph TB
+    subgraph Network["Network Security"]
+        N1[VPC/Private Subnets]
+        N2[Firewall Rules]
+        N3[VPN/Private Link]
+    end
+
+    subgraph Access["Access Control"]
+        A1[IAM Roles]
+        A2[Service Accounts]
+        A3[Least Privilege]
+    end
+
+    subgraph Data["Data Protection"]
+        D1[Encryption at Rest]
+        D2[Encryption in Transit]
+        D3[Data Masking]
+        D4[Tokenization]
+    end
+
+    subgraph Audit["Audit & Compliance"]
+        C1[Access Logs]
+        C2[Change Tracking]
+        C3[Data Lineage]
+    end
+
+    Network --> Access
+    Access --> Data
+    Data --> Audit
+
+    style Network fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    style Access fill:#fff3e0,stroke:#e65100,stroke-width:2px
+    style Data fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
+    style Audit fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+```
+
+### Sensitive Data Handling
+
+```python
+import hashlib
+from cryptography.fernet import Fernet
+
+class DataMasker:
+    def __init__(self, key):
+        self.cipher = Fernet(key)
+
+    def mask_email(self, email):
+        """Mask email address"""
+        if not email or '@' not in email:
+            return email
+        username, domain = email.split('@')
+        return f"{username[0]}{'*' * (len(username) - 2)}{username[-1]}@{domain}"
+
+    def hash_pii(self, value):
+        """One-way hash for PII"""
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    def encrypt_sensitive(self, value):
+        """Reversible encryption for sensitive data"""
+        return self.cipher.encrypt(value.encode()).decode()
+
+    def decrypt_sensitive(self, encrypted_value):
+        """Decrypt sensitive data"""
+        return self.cipher.decrypt(encrypted_value.encode()).decode()
+
+# Example usage
+masker = DataMasker(Fernet.generate_key())
+
+# Mask PII in ETL
+df['email_masked'] = df['email'].apply(masker.mask_email)
+df['ssn_hashed'] = df['ssn'].apply(masker.hash_pii)
+df['credit_card_encrypted'] = df['credit_card'].apply(masker.encrypt_sensitive)
+```
+
+## 8. Documentation & Metadata
+
+### Essential Documentation
+
+```mermaid
+mindmap
+    root((ETL Documentation))
+        Technical Specs
+            Data Flow Diagrams
+            Schema Definitions
+            Transformation Logic
+            Dependencies
+        Operational
+            Run Books
+            Troubleshooting Guides
+            SLA Definitions
+            Contact Information
+        Business
+            Purpose & Objectives
+            Data Dictionary
+            Business Rules
+            KPIs & Metrics
+        Compliance
+            Data Classification
+            Retention Policies
+            Privacy Requirements
+            Audit Requirements
+```
+
+### Metadata Schema Example
+
+```sql
+-- Job metadata
+CREATE TABLE etl_job_metadata (
+    job_id VARCHAR(100) PRIMARY KEY,
+    job_name VARCHAR(200),
+    description TEXT,
+    schedule_cron VARCHAR(100),
+    owner_team VARCHAR(100),
+    source_systems TEXT[],
+    target_systems TEXT[],
+    sla_minutes INTEGER,
+    created_date TIMESTAMP,
+    updated_date TIMESTAMP
+);
+
+-- Execution tracking
+CREATE TABLE etl_job_execution (
+    execution_id BIGSERIAL PRIMARY KEY,
+    job_id VARCHAR(100) REFERENCES etl_job_metadata(job_id),
+    start_time TIMESTAMP,
+    end_time TIMESTAMP,
+    status VARCHAR(50),
+    records_extracted BIGINT,
+    records_transformed BIGINT,
+    records_loaded BIGINT,
+    records_rejected BIGINT,
+    error_message TEXT,
+    execution_metadata JSONB
+);
+
+-- Data lineage
+CREATE TABLE etl_data_lineage (
+    lineage_id BIGSERIAL PRIMARY KEY,
+    execution_id BIGINT REFERENCES etl_job_execution(execution_id),
+    source_table VARCHAR(200),
+    source_column VARCHAR(200),
+    target_table VARCHAR(200),
+    target_column VARCHAR(200),
+    transformation_applied TEXT
+);
+```
+
+## Summary: Golden Rules of ETL
+
+```mermaid
+graph TB
+    G1[1. Design for Failure<br/>Expect and handle errors gracefully]
+    G2[2. Make it Idempotent<br/>Same input = Same output]
+    G3[3. Quality First<br/>Validate early and often]
+    G4[4. Monitor Everything<br/>You can't improve what you don't measure]
+    G5[5. Document Thoroughly<br/>Future you will thank present you]
+    G6[6. Test Rigorously<br/>Unit, integration, and E2E]
+    G7[7. Secure by Default<br/>Encrypt, mask, and audit]
+    G8[8. Optimize for Maintainability<br/>Code clarity over cleverness]
+
+    style G1 fill:#ffcdd2,stroke:#c62828,stroke-width:2px
+    style G2 fill:#c5e1a5,stroke:#558b2f,stroke-width:2px
+    style G3 fill:#fff9c4,stroke:#f57f17,stroke-width:2px
+    style G4 fill:#b3e5fc,stroke:#0277bd,stroke-width:2px
+    style G5 fill:#f8bbd0,stroke:#c2185b,stroke-width:2px
+    style G6 fill:#dcedc8,stroke:#689f38,stroke-width:2px
+    style G7 fill:#ffccbc,stroke:#d84315,stroke-width:2px
+    style G8 fill:#d1c4e9,stroke:#512da8,stroke-width:2px
+```
+
+These best practices form the foundation of production-ready ETL systems that are reliable, maintainable, and scalable.

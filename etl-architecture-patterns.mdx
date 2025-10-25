@@ -1,0 +1,641 @@
+# ETL Architecture Patterns
+
+## Overview
+
+This guide explores proven architectural patterns for building robust, scalable, and maintainable ETL pipelines. Each pattern addresses specific business requirements and technical constraints.
+
+## 1. Layered Architecture Pattern
+
+The layered architecture separates concerns into distinct layers, promoting modularity and maintainability.
+
+```mermaid
+graph TB
+    subgraph Sources["Source Layer"]
+        S1[(OLTP DB)]
+        S2[APIs]
+        S3[Files]
+        S4[Streams]
+    end
+
+    subgraph Landing["Landing/Raw Layer"]
+        L1[(Raw Data)]
+        L2[File Storage]
+    end
+
+    subgraph Staging["Staging Layer"]
+        ST1[(Staging DB)]
+        ST2[Validation]
+        ST3[Cleansing]
+    end
+
+    subgraph Integration["Integration Layer"]
+        I1[Data Integration]
+        I2[Business Rules]
+        I3[Transformation]
+    end
+
+    subgraph Presentation["Presentation Layer"]
+        P1[(Data Warehouse)]
+        P2[(Data Marts)]
+        P3[Cubes]
+    end
+
+    S1 & S2 & S3 & S4 --> L1 & L2
+    L1 & L2 --> ST1
+    ST1 --> ST2 --> ST3
+    ST3 --> I1 --> I2 --> I3
+    I3 --> P1
+    P1 --> P2 & P3
+
+    style Sources fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    style Landing fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+    style Staging fill:#fff3e0,stroke:#e65100,stroke-width:2px
+    style Integration fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
+    style Presentation fill:#fce4ec,stroke:#c2185b,stroke-width:2px
+```
+
+### Layer Responsibilities
+
+| Layer | Purpose | Retention | Example Tools |
+|-------|---------|-----------|---------------|
+| **Source** | Operational systems | N/A | MySQL, PostgreSQL, APIs |
+| **Landing** | Raw data capture | 30-90 days | S3, ADLS, HDFS |
+| **Staging** | Validation & cleansing | 7-30 days | Staging tables, Temp storage |
+| **Integration** | Business logic | Permanent | Data warehouse staging |
+| **Presentation** | Analytics-ready data | Permanent | Star schema, Data marts |
+
+### Benefits
+- Clear separation of concerns
+- Easy to debug and troubleshoot
+- Supports data lineage tracking
+- Enables reprocessing from any layer
+
+### Use Cases
+- Enterprise data warehousing
+- Regulated industries requiring audit trails
+- Complex transformation requirements
+
+## 2. Lambda Architecture
+
+Combines batch and real-time processing for comprehensive data processing.
+
+```mermaid
+graph TB
+    subgraph Sources
+        DS[Data Sources]
+    end
+
+    subgraph Ingestion["Ingestion Layer"]
+        DS --> MQ[Message Queue<br/>Kafka/Kinesis]
+    end
+
+    subgraph Batch["Batch Layer"]
+        MQ --> BStore[(Immutable<br/>Master Dataset)]
+        BStore --> BProc[Batch Processing<br/>Spark/Hadoop]
+        BProc --> BView[(Batch Views)]
+    end
+
+    subgraph Speed["Speed Layer"]
+        MQ --> SProc[Stream Processing<br/>Flink/Storm]
+        SProc --> SView[(Real-time Views)]
+    end
+
+    subgraph Serving["Serving Layer"]
+        BView --> Merge[Merge Results]
+        SView --> Merge
+        Merge --> Query[Query Interface]
+    end
+
+    style Batch fill:#e3f2fd,stroke:#1976d2,stroke-width:3px
+    style Speed fill:#fff3e0,stroke:#e65100,stroke-width:3px
+    style Serving fill:#e8f5e9,stroke:#2e7d32,stroke-width:3px
+```
+
+### Components
+
+**Batch Layer:**
+- Processes complete dataset
+- High latency (hours)
+- Accuracy over speed
+- Recomputable
+
+**Speed Layer:**
+- Processes recent data only
+- Low latency (seconds)
+- Compensates for batch lag
+- Eventually replaced by batch
+
+**Serving Layer:**
+- Indexes batch and speed views
+- Answers queries
+- Merges results
+
+### Benefits
+- Handles both historical and real-time data
+- Fault-tolerant
+- Balances latency and throughput
+
+### Challenges
+- Operational complexity
+- Duplicate code (batch + streaming)
+- Higher infrastructure costs
+
+## 3. Kappa Architecture
+
+Simplified architecture using only stream processing.
+
+```mermaid
+graph LR
+    subgraph Sources
+        S[Event Sources]
+    end
+
+    subgraph Streaming["Stream Processing Layer"]
+        S --> MQ[Message Queue<br/>Kafka]
+        MQ --> SP1[Stream Processor 1<br/>Fast Processing]
+        MQ --> SP2[Stream Processor 2<br/>Historical Replay]
+    end
+
+    subgraph Storage
+        SP1 --> RT[(Real-time Views)]
+        SP2 --> HIST[(Historical Views)]
+    end
+
+    subgraph Serving
+        RT --> API[Query API]
+        HIST --> API
+    end
+
+    style Streaming fill:#e3f2fd,stroke:#1976d2,stroke-width:3px
+```
+
+### Key Principles
+- Everything is a stream
+- Single processing paradigm
+- Replay capability for reprocessing
+- Simpler than Lambda
+
+### Benefits
+- Single codebase
+- Lower complexity
+- Easier to maintain
+
+### Use Cases
+- Event-driven systems
+- Real-time analytics
+- IoT data processing
+
+## 4. Hub-and-Spoke Pattern
+
+Centralized ETL hub serving multiple downstream systems.
+
+```mermaid
+graph TB
+    subgraph Sources["Source Systems"]
+        S1[ERP]
+        S2[CRM]
+        S3[Marketing]
+        S4[Sales]
+        S5[Finance]
+    end
+
+    subgraph Hub["Central ETL Hub"]
+        direction TB
+        E[Extract Layer]
+        T[Transform Layer]
+        Q[Quality Layer]
+        M[Master Data]
+        E --> T --> Q --> M
+    end
+
+    subgraph Spokes["Target Systems"]
+        T1[(DW)]
+        T2[(Analytics)]
+        T3[(Reports)]
+        T4[(Data Lake)]
+        T5[(ML Platform)]
+    end
+
+    S1 & S2 & S3 & S4 & S5 --> Hub
+    Hub --> T1 & T2 & T3 & T4 & T5
+
+    style Hub fill:#fff9c4,stroke:#f57f17,stroke-width:3px
+```
+
+### Benefits
+- Centralized governance
+- Single source of truth
+- Reusable transformations
+- Simplified data lineage
+
+### Challenges
+- Single point of failure
+- Can become bottleneck
+- Requires robust architecture
+
+## 5. Microservices ETL Pattern
+
+Decentralized architecture with specialized ETL services.
+
+```mermaid
+graph TB
+    subgraph Sources
+        S1[Source A]
+        S2[Source B]
+        S3[Source C]
+    end
+
+    subgraph Orchestration
+        O[Workflow Orchestrator<br/>Airflow/Prefect]
+    end
+
+    subgraph Services["ETL Microservices"]
+        M1[Customer ETL<br/>Service]
+        M2[Order ETL<br/>Service]
+        M3[Product ETL<br/>Service]
+        M4[Inventory ETL<br/>Service]
+    end
+
+    subgraph Targets
+        T1[(Customer DW)]
+        T2[(Order DW)]
+        T3[(Product DW)]
+        T4[(Inventory DW)]
+    end
+
+    S1 --> O
+    S2 --> O
+    S3 --> O
+
+    O --> M1 & M2 & M3 & M4
+
+    M1 --> T1
+    M2 --> T2
+    M3 --> T3
+    M4 --> T4
+
+    style Services fill:#e1f5fe,stroke:#0277bd,stroke-width:2px
+    style Orchestration fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+```
+
+### Characteristics
+- Domain-driven design
+- Independent deployment
+- Technology diversity
+- Scalable per service
+
+### Benefits
+- Team autonomy
+- Independent scaling
+- Technology flexibility
+- Fault isolation
+
+### Challenges
+- Distributed system complexity
+- Service coordination
+- Monitoring overhead
+
+## 6. Data Vault Pattern
+
+Modeling pattern for enterprise data warehousing.
+
+```mermaid
+graph TB
+    subgraph Sources["Source Systems"]
+        SRC[Multiple Sources]
+    end
+
+    subgraph Staging["Staging Area"]
+        STG[Raw Data]
+    end
+
+    subgraph DataVault["Data Vault Layer"]
+        direction TB
+        H[Hubs<br/>Business Keys]
+        L[Links<br/>Relationships]
+        S[Satellites<br/>Descriptive Data]
+
+        H -.-> L
+        L -.-> S
+    end
+
+    subgraph Info["Information Marts"]
+        DM1[Sales Mart]
+        DM2[Finance Mart]
+        DM3[Marketing Mart]
+    end
+
+    SRC --> STG
+    STG --> H & L & S
+    H & L & S --> DM1 & DM2 & DM3
+
+    style DataVault fill:#e8eaf6,stroke:#3f51b5,stroke-width:3px
+```
+
+### Components
+
+**Hubs:**
+- Store business keys
+- Represent core business entities
+- Immutable
+
+**Links:**
+- Represent relationships
+- Connect hubs
+- Track associations over time
+
+**Satellites:**
+- Store descriptive attributes
+- Time-variant data
+- Context-specific
+
+### Benefits
+- Highly scalable
+- Audit trail built-in
+- Handles source system changes
+- Parallel loading
+
+### Use Cases
+- Enterprise data warehouses
+- Regulatory compliance
+- Complex source systems
+
+## 7. Medallion Architecture (Bronze-Silver-Gold)
+
+Modern lakehouse pattern popularized by Databricks.
+
+```mermaid
+graph LR
+    subgraph Sources
+        S[Data Sources]
+    end
+
+    subgraph Bronze["Bronze Layer<br/>(Raw)"]
+        B1[Raw Ingestion]
+        B2[Append-only]
+        B3[Full History]
+    end
+
+    subgraph Silver["Silver Layer<br/>(Refined)"]
+        S1[Cleaned Data]
+        S2[Validated]
+        S3[Deduplicated]
+    end
+
+    subgraph Gold["Gold Layer<br/>(Curated)"]
+        G1[Business-level]
+        G2[Aggregated]
+        G3[Feature Engineered]
+    end
+
+    subgraph Consumption
+        C1[BI Reports]
+        C2[ML Models]
+        C3[Analytics]
+    end
+
+    S --> B1
+    B1 --> B2
+    B2 --> B3
+    B3 --> S1
+    S1 --> S2
+    S2 --> S3
+    S3 --> G1
+    G1 --> G2
+    G2 --> G3
+    G3 --> C1 & C2 & C3
+
+    style Bronze fill:#cd7f32,color:#fff,stroke:#8b4513,stroke-width:3px
+    style Silver fill:#c0c0c0,stroke:#808080,stroke-width:3px
+    style Gold fill:#ffd700,stroke:#daa520,stroke-width:3px
+```
+
+### Layer Details
+
+| Layer | Description | Format | Quality |
+|-------|-------------|--------|---------|
+| **Bronze** | Raw data as-is | Parquet, Avro | Uncleaned |
+| **Silver** | Validated & cleaned | Delta Lake | High |
+| **Gold** | Business aggregates | Delta Lake | Production |
+
+### Benefits
+- Clear data quality progression
+- Supports data science workflows
+- Enables data recovery
+- Optimized for cloud storage
+
+## 8. Event-Driven Architecture
+
+CDC-based real-time data integration.
+
+```mermaid
+sequenceDiagram
+    participant DB as Source Database
+    participant CDC as CDC Tool<br/>(Debezium)
+    participant Kafka as Event Stream<br/>(Kafka)
+    participant Proc as Stream Processor
+    participant DW as Data Warehouse
+    participant Cache as Cache Layer
+
+    DB->>CDC: Capture changes
+    CDC->>Kafka: Publish events
+    Kafka->>Proc: Subscribe to events
+
+    par Parallel Processing
+        Proc->>DW: Update warehouse
+    and
+        Proc->>Cache: Update cache
+    end
+
+    Note over DB,Cache: Near real-time propagation
+```
+
+### Components
+- **Change Data Capture (CDC):** Debezium, Oracle GoldenGate
+- **Event Streaming:** Kafka, Pulsar, AWS Kinesis
+- **Stream Processing:** Kafka Streams, Flink, Spark Streaming
+- **Sink Connectors:** JDBC, S3, Elasticsearch
+
+### Benefits
+- Real-time data availability
+- Reduced source system load
+- Event sourcing capability
+- Decoupled systems
+
+## 9. Federated ETL Pattern
+
+Distributed ETL across multiple domains.
+
+```mermaid
+graph TB
+    subgraph Domain1["Sales Domain"]
+        D1S[Sales Sources]
+        D1E[Sales ETL]
+        D1T[(Sales DW)]
+        D1S --> D1E --> D1T
+    end
+
+    subgraph Domain2["Marketing Domain"]
+        D2S[Marketing Sources]
+        D2E[Marketing ETL]
+        D2T[(Marketing DW)]
+        D2S --> D2E --> D2T
+    end
+
+    subgraph Domain3["Finance Domain"]
+        D3S[Finance Sources]
+        D3E[Finance ETL]
+        D3T[(Finance DW)]
+        D3S --> D3E --> D3T
+    end
+
+    subgraph Federation["Federation Layer"]
+        Fed[Data Virtualization<br/>or<br/>Unified Query Layer]
+    end
+
+    D1T & D2T & D3T --> Fed
+
+    subgraph Analytics
+        Fed --> A1[Cross-domain<br/>Analytics]
+    end
+
+    style Domain1 fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    style Domain2 fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+    style Domain3 fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
+    style Federation fill:#fff9c4,stroke:#f57f17,stroke-width:3px
+```
+
+### Benefits
+- Domain autonomy
+- Organizational alignment
+- Parallel development
+- Reduced coupling
+
+### Challenges
+- Cross-domain queries
+- Data governance
+- Inconsistent standards
+
+## 10. Hybrid Cloud ETL
+
+Multi-cloud and on-premises integration.
+
+```mermaid
+graph TB
+    subgraph OnPrem["On-Premises"]
+        O1[(Legacy DB)]
+        O2[File Servers]
+    end
+
+    subgraph AWS["AWS Cloud"]
+        A1[S3 Buckets]
+        A2[Glue ETL]
+        A3[(Redshift)]
+    end
+
+    subgraph Azure["Azure Cloud"]
+        B1[Blob Storage]
+        B2[Data Factory]
+        B3[(Synapse)]
+    end
+
+    subgraph Integration["Integration Layer"]
+        I1[API Gateway]
+        I2[Data Sync]
+        I3[VPN/Direct Connect]
+    end
+
+    O1 & O2 --> I3
+    I3 --> A1 & B1
+    A1 --> A2 --> A3
+    B1 --> B2 --> B3
+
+    A3 -.->|Federated Query| I1
+    B3 -.->|Federated Query| I1
+
+    style OnPrem fill:#e0e0e0,stroke:#616161,stroke-width:2px
+    style AWS fill:#ff9900,stroke:#cc7a00,stroke-width:2px
+    style Azure fill:#0078d4,stroke:#005a9e,stroke-width:2px
+```
+
+## Architecture Selection Guide
+
+```mermaid
+flowchart TD
+    Start{What is your<br/>primary requirement?}
+
+    Start -->|Real-time + Historical| Lambda[Lambda Architecture]
+    Start -->|Real-time Only| Kappa[Kappa Architecture]
+    Start -->|Batch Processing| Batch{Complexity?}
+
+    Batch -->|Simple| Layer[Layered Architecture]
+    Batch -->|Complex/Audit| Vault[Data Vault]
+    Batch -->|Cloud/Modern| Medal[Medallion Architecture]
+
+    Start -->|Multiple Domains| Fed{Governance Model?}
+    Fed -->|Centralized| Hub[Hub-and-Spoke]
+    Fed -->|Decentralized| FedArch[Federated]
+
+    Start -->|Microservices| Micro[Microservices ETL]
+    Start -->|Event-Driven| Event[Event-Driven]
+
+    style Start fill:#4caf50,color:#fff
+    style Lambda fill:#2196f3,color:#fff
+    style Kappa fill:#2196f3,color:#fff
+    style Medal fill:#ff9800,color:#fff
+```
+
+## Best Practices Across Patterns
+
+### 1. Idempotency
+Ensure ETL jobs can run multiple times with same result:
+```python
+# Bad: Appends duplicates
+INSERT INTO target SELECT * FROM source
+
+# Good: Merge/Upsert
+MERGE INTO target USING source
+ON target.id = source.id
+WHEN MATCHED THEN UPDATE
+WHEN NOT MATCHED THEN INSERT
+```
+
+### 2. Checkpointing
+Track progress to enable recovery:
+```sql
+CREATE TABLE etl_checkpoint (
+    job_name VARCHAR(100),
+    last_processed_timestamp TIMESTAMP,
+    last_processed_id BIGINT,
+    checkpoint_time TIMESTAMP
+)
+```
+
+### 3. Monitoring
+Instrument all critical paths:
+- Job start/end times
+- Record counts
+- Data quality metrics
+- Error rates
+- Resource utilization
+
+### 4. Data Lineage
+Track data flow through the system:
+```mermaid
+graph LR
+    A[source_db.customers] -->|extract_customers_job| B[staging.stg_customers]
+    B -->|transform_customers| C[dw.dim_customer]
+    C -->|aggregate_sales| D[dw.fact_sales_summary]
+```
+
+## Conclusion
+
+Choosing the right ETL architecture depends on:
+- **Data volume and velocity**
+- **Latency requirements**
+- **Organizational structure**
+- **Technology stack**
+- **Compliance requirements**
+- **Team expertise**
+
+Most modern enterprises use a **combination of patterns**, selecting the appropriate approach for each use case while maintaining consistent practices for monitoring, error handling, and data quality.

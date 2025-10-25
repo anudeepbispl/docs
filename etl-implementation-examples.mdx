@@ -1,0 +1,1001 @@
+# ETL Implementation Examples
+
+## Real-World Scenarios & Code Implementations
+
+This guide provides practical, production-ready examples of ETL pipelines for common use cases.
+
+## 1. E-Commerce Data Warehouse Pipeline
+
+### Architecture Overview
+
+```mermaid
+graph TB
+    subgraph Sources["Data Sources"]
+        S1[(MySQL<br/>Orders DB)]
+        S2[(PostgreSQL<br/>Customer DB)]
+        S3[Product API]
+        S4[Inventory Files<br/>S3]
+    end
+
+    subgraph ETL["ETL Layer - Apache Airflow"]
+        direction TB
+        E1[Extract Task]
+        E2[Validate Task]
+        E3[Transform Task]
+        E4[Load Task]
+        E5[Reconcile Task]
+
+        E1 --> E2 --> E3 --> E4 --> E5
+    end
+
+    subgraph Warehouse["Data Warehouse - Snowflake"]
+        direction TB
+        W1[Staging Layer]
+        W2[Integration Layer]
+        W3[Presentation Layer]
+
+        W1 --> W2 --> W3
+    end
+
+    subgraph Analytics["Analytics & BI"]
+        A1[Tableau]
+        A2[Power BI]
+        A3[Python Analytics]
+    end
+
+    S1 & S2 & S3 & S4 --> E1
+    E5 --> W1
+    W3 --> A1 & A2 & A3
+
+    style Sources fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    style ETL fill:#fff3e0,stroke:#e65100,stroke-width:2px
+    style Warehouse fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
+    style Analytics fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+```
+
+### Data Flow Details
+
+```mermaid
+sequenceDiagram
+    participant O as Orders DB
+    participant C as Customer DB
+    participant P as Product API
+    participant ETL as ETL Pipeline
+    participant STG as Staging
+    participant DW as Data Warehouse
+
+    par Parallel Extraction
+        O->>ETL: Extract orders (CDC)
+        C->>ETL: Extract customers (Full)
+        P->>ETL: Extract products (API)
+    end
+
+    ETL->>ETL: Validate schemas
+    ETL->>ETL: Data quality checks
+
+    ETL->>STG: Load raw data
+
+    Note over ETL,STG: Transformation Layer
+
+    ETL->>ETL: Join orders + customers
+    ETL->>ETL: Enrich with product data
+    ETL->>ETL: Calculate metrics
+
+    ETL->>DW: Load fact tables
+    ETL->>DW: Load dimension tables
+    ETL->>DW: Update aggregates
+
+    DW-->>ETL: Row counts
+    ETL->>ETL: Reconciliation check
+```
+
+### Implementation: Apache Airflow DAG
+
+```python
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+from airflow.providers.amazon.aws.hooks.s3 import S3Hook
+from airflow.providers.snowflake.operators.snowflake import SnowflakeOperator
+from airflow.utils.dates import days_ago
+from datetime import timedelta
+import pandas as pd
+import logging
+
+default_args = {
+    'owner': 'data-team',
+    'depends_on_past': False,
+    'email': ['alerts@company.com'],
+    'email_on_failure': True,
+    'email_on_retry': False,
+    'retries': 3,
+    'retry_delay': timedelta(minutes=5),
+}
+
+dag = DAG(
+    'ecommerce_daily_etl',
+    default_args=default_args,
+    description='Daily e-commerce data warehouse ETL',
+    schedule_interval='0 2 * * *',  # 2 AM daily
+    start_date=days_ago(1),
+    catchup=False,
+    tags=['ecommerce', 'daily', 'warehouse'],
+)
+
+def extract_orders(**context):
+    """Extract orders from MySQL using CDC approach"""
+    from mysql.connector import connect
+
+    # Get last processed timestamp from XCom or metadata table
+    execution_date = context['execution_date']
+    last_run = context['prev_execution_date']
+
+    logging.info(f"Extracting orders from {last_run} to {execution_date}")
+
+    connection = connect(
+        host='mysql.orders.internal',
+        user='etl_user',
+        password='{{ var.value.mysql_password }}',
+        database='orders'
+    )
+
+    query = """
+        SELECT
+            order_id,
+            customer_id,
+            order_date,
+            total_amount,
+            status,
+            modified_date
+        FROM orders
+        WHERE modified_date >= %s
+          AND modified_date < %s
+    """
+
+    df = pd.read_sql(query, connection, params=[last_run, execution_date])
+    connection.close()
+
+    logging.info(f"Extracted {len(df)} orders")
+
+    # Save to S3 staging
+    s3_hook = S3Hook(aws_conn_id='aws_default')
+    csv_buffer = df.to_csv(index=False)
+
+    s3_key = f"staging/orders/{execution_date.strftime('%Y%m%d')}/orders.csv"
+    s3_hook.load_string(
+        string_data=csv_buffer,
+        key=s3_key,
+        bucket_name='company-etl-staging'
+    )
+
+    # Push metadata to XCom
+    context['task_instance'].xcom_push(
+        key='orders_count',
+        value=len(df)
+    )
+    context['task_instance'].xcom_push(
+        key='orders_s3_key',
+        value=s3_key
+    )
+
+def extract_customers(**context):
+    """Extract full customer dimension"""
+    from psycopg2 import connect
+
+    logging.info("Extracting customer data")
+
+    connection = connect(
+        host='postgres.customers.internal',
+        user='etl_user',
+        password='{{ var.value.postgres_password }}',
+        database='customers'
+    )
+
+    query = """
+        SELECT
+            customer_id,
+            first_name,
+            last_name,
+            email,
+            phone,
+            registration_date,
+            customer_segment,
+            lifetime_value
+        FROM customers
+        WHERE is_deleted = false
+    """
+
+    df = pd.read_sql(query, connection)
+    connection.close()
+
+    # Data quality checks
+    quality_issues = []
+
+    # Check for nulls in required fields
+    required_fields = ['customer_id', 'email']
+    for field in required_fields:
+        null_count = df[field].isnull().sum()
+        if null_count > 0:
+            quality_issues.append(f"{field} has {null_count} null values")
+
+    # Check for duplicate customer_ids
+    duplicates = df[df.duplicated(subset=['customer_id'], keep=False)]
+    if len(duplicates) > 0:
+        quality_issues.append(f"Found {len(duplicates)} duplicate customer_ids")
+
+    if quality_issues:
+        raise ValueError(f"Data quality issues: {', '.join(quality_issues)}")
+
+    logging.info(f"Extracted {len(df)} customers with passing quality checks")
+
+    # Save to S3
+    execution_date = context['execution_date']
+    s3_hook = S3Hook(aws_conn_id='aws_default')
+    csv_buffer = df.to_csv(index=False)
+
+    s3_key = f"staging/customers/{execution_date.strftime('%Y%m%d')}/customers.csv"
+    s3_hook.load_string(
+        string_data=csv_buffer,
+        key=s3_key,
+        bucket_name='company-etl-staging'
+    )
+
+    context['task_instance'].xcom_push(key='customers_count', value=len(df))
+    context['task_instance'].xcom_push(key='customers_s3_key', value=s3_key)
+
+def transform_and_enrich(**context):
+    """Transform and enrich data for warehouse"""
+    from io import StringIO
+
+    s3_hook = S3Hook(aws_conn_id='aws_default')
+
+    # Load extracted data from S3
+    orders_key = context['task_instance'].xcom_pull(
+        task_ids='extract_orders',
+        key='orders_s3_key'
+    )
+    customers_key = context['task_instance'].xcom_pull(
+        task_ids='extract_customers',
+        key='customers_s3_key'
+    )
+
+    orders_csv = s3_hook.read_key(orders_key, 'company-etl-staging')
+    customers_csv = s3_hook.read_key(customers_key, 'company-etl-staging')
+
+    df_orders = pd.read_csv(StringIO(orders_csv))
+    df_customers = pd.read_csv(StringIO(customers_csv))
+
+    # Enrich orders with customer data
+    df_enriched = df_orders.merge(
+        df_customers,
+        on='customer_id',
+        how='left'
+    )
+
+    # Add derived columns
+    df_enriched['order_year'] = pd.to_datetime(df_enriched['order_date']).dt.year
+    df_enriched['order_month'] = pd.to_datetime(df_enriched['order_date']).dt.month
+    df_enriched['order_quarter'] = pd.to_datetime(df_enriched['order_date']).dt.quarter
+
+    # Calculate customer metrics
+    df_enriched['is_first_order'] = df_enriched.groupby('customer_id')['order_date'].transform('min') == df_enriched['order_date']
+
+    # Save transformed data
+    execution_date = context['execution_date']
+    s3_key = f"transformed/orders_enriched/{execution_date.strftime('%Y%m%d')}/orders_enriched.csv"
+
+    csv_buffer = df_enriched.to_csv(index=False)
+    s3_hook.load_string(
+        string_data=csv_buffer,
+        key=s3_key,
+        bucket_name='company-etl-staging'
+    )
+
+    logging.info(f"Transformed {len(df_enriched)} enriched order records")
+
+    context['task_instance'].xcom_push(key='enriched_s3_key', value=s3_key)
+    context['task_instance'].xcom_push(key='enriched_count', value=len(df_enriched))
+
+def data_reconciliation(**context):
+    """Verify data integrity after load"""
+
+    # Get counts from extraction
+    orders_extracted = context['task_instance'].xcom_pull(
+        task_ids='extract_orders',
+        key='orders_count'
+    )
+
+    enriched_loaded = context['task_instance'].xcom_pull(
+        task_ids='transform_and_enrich',
+        key='enriched_count'
+    )
+
+    # Query Snowflake for loaded count
+    from airflow.providers.snowflake.hooks.snowflake import SnowflakeHook
+
+    sf_hook = SnowflakeHook(snowflake_conn_id='snowflake_default')
+
+    execution_date = context['execution_date']
+    query = f"""
+        SELECT COUNT(*) as cnt
+        FROM warehouse.fact_orders
+        WHERE load_date = '{execution_date.strftime('%Y-%m-%d')}'
+    """
+
+    result = sf_hook.get_first(query)
+    warehouse_count = result[0] if result else 0
+
+    # Reconciliation check
+    logging.info(f"Reconciliation - Extracted: {orders_extracted}, Loaded: {warehouse_count}")
+
+    if warehouse_count != orders_extracted:
+        raise ValueError(
+            f"Reconciliation failed! Extracted {orders_extracted} orders "
+            f"but loaded {warehouse_count} to warehouse"
+        )
+
+    logging.info("Reconciliation passed successfully")
+
+# Define tasks
+extract_orders_task = PythonOperator(
+    task_id='extract_orders',
+    python_callable=extract_orders,
+    dag=dag,
+)
+
+extract_customers_task = PythonOperator(
+    task_id='extract_customers',
+    python_callable=extract_customers,
+    dag=dag,
+)
+
+transform_task = PythonOperator(
+    task_id='transform_and_enrich',
+    python_callable=transform_and_enrich,
+    dag=dag,
+)
+
+load_to_snowflake = SnowflakeOperator(
+    task_id='load_to_snowflake',
+    snowflake_conn_id='snowflake_default',
+    sql="""
+        -- Load to staging
+        COPY INTO warehouse.stg_orders_enriched
+        FROM @etl_stage/{{ ti.xcom_pull(task_ids='transform_and_enrich', key='enriched_s3_key') }}
+        FILE_FORMAT = (TYPE = 'CSV' SKIP_HEADER = 1);
+
+        -- Merge into fact table
+        MERGE INTO warehouse.fact_orders tgt
+        USING warehouse.stg_orders_enriched src
+        ON tgt.order_id = src.order_id
+        WHEN MATCHED THEN
+            UPDATE SET
+                total_amount = src.total_amount,
+                status = src.status,
+                modified_date = src.modified_date
+        WHEN NOT MATCHED THEN
+            INSERT (order_id, customer_id, order_date, total_amount, status, load_date)
+            VALUES (src.order_id, src.customer_id, src.order_date, src.total_amount, src.status, CURRENT_DATE());
+
+        -- Update dimensions
+        MERGE INTO warehouse.dim_customer tgt
+        USING (SELECT DISTINCT customer_id, first_name, last_name, email FROM warehouse.stg_orders_enriched) src
+        ON tgt.customer_id = src.customer_id
+        WHEN MATCHED THEN
+            UPDATE SET
+                first_name = src.first_name,
+                last_name = src.last_name,
+                email = src.email
+        WHEN NOT MATCHED THEN
+            INSERT (customer_id, first_name, last_name, email)
+            VALUES (src.customer_id, src.first_name, src.last_name, src.email);
+    """,
+    dag=dag,
+)
+
+reconcile_task = PythonOperator(
+    task_id='data_reconciliation',
+    python_callable=data_reconciliation,
+    dag=dag,
+)
+
+# Define dependencies
+[extract_orders_task, extract_customers_task] >> transform_task >> load_to_snowflake >> reconcile_task
+```
+
+## 2. Real-Time Streaming ETL with Kafka
+
+### Architecture
+
+```mermaid
+graph LR
+    subgraph Sources
+        S1[Web Events]
+        S2[Mobile Apps]
+        S3[IoT Devices]
+    end
+
+    subgraph Ingestion["Kafka Cluster"]
+        K1[Topic: raw-events]
+    end
+
+    subgraph Processing["Stream Processing - Flink"]
+        F1[Deserialization]
+        F2[Validation]
+        F3[Enrichment]
+        F4[Aggregation]
+        F5[Windowing]
+    end
+
+    subgraph Sinks["Data Sinks"]
+        D1[(PostgreSQL<br/>Real-time)]
+        D2[(Elasticsearch<br/>Search)]
+        D3[S3<br/>Archive]
+    end
+
+    S1 & S2 & S3 --> K1
+    K1 --> F1
+    F1 --> F2 --> F3 --> F4 --> F5
+    F5 --> D1 & D2 & D3
+
+    style Processing fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+```
+
+### Kafka Streams Implementation
+
+```python
+from kafka import KafkaConsumer, KafkaProducer
+from kafka.errors import KafkaError
+import json
+import logging
+from datetime import datetime
+import psycopg2
+from psycopg2.extras import execute_batch
+
+class StreamETLProcessor:
+    def __init__(self, config):
+        self.config = config
+        self.consumer = None
+        self.producer = None
+        self.db_connection = None
+        self.batch_size = 100
+        self.batch_buffer = []
+
+    def initialize(self):
+        """Initialize Kafka consumer, producer, and DB connection"""
+
+        # Kafka Consumer
+        self.consumer = KafkaConsumer(
+            'raw-events',
+            bootstrap_servers=self.config['kafka_brokers'],
+            group_id='etl-processor-group',
+            auto_offset_reset='earliest',
+            enable_auto_commit=True,
+            value_deserializer=lambda m: json.loads(m.decode('utf-8')),
+            max_poll_records=500
+        )
+
+        # Kafka Producer for processed events
+        self.producer = KafkaProducer(
+            bootstrap_servers=self.config['kafka_brokers'],
+            value_serializer=lambda v: json.dumps(v).encode('utf-8'),
+            compression_type='gzip',
+            acks='all'
+        )
+
+        # Database connection
+        self.db_connection = psycopg2.connect(
+            host=self.config['db_host'],
+            database=self.config['db_name'],
+            user=self.config['db_user'],
+            password=self.config['db_password']
+        )
+
+        logging.info("Stream ETL Processor initialized")
+
+    def validate_event(self, event):
+        """Validate event structure and data quality"""
+        required_fields = ['event_id', 'event_type', 'timestamp', 'user_id']
+
+        # Check required fields
+        for field in required_fields:
+            if field not in event:
+                return False, f"Missing required field: {field}"
+
+        # Validate timestamp
+        try:
+            datetime.fromisoformat(event['timestamp'])
+        except ValueError:
+            return False, "Invalid timestamp format"
+
+        # Validate event type
+        valid_types = ['page_view', 'click', 'purchase', 'signup']
+        if event['event_type'] not in valid_types:
+            return False, f"Invalid event type: {event['event_type']}"
+
+        return True, None
+
+    def enrich_event(self, event):
+        """Enrich event with additional context"""
+
+        # Add processing metadata
+        event['processed_at'] = datetime.utcnow().isoformat()
+        event['processor_version'] = '1.0.0'
+
+        # Derive fields
+        ts = datetime.fromisoformat(event['timestamp'])
+        event['event_date'] = ts.date().isoformat()
+        event['event_hour'] = ts.hour
+        event['event_day_of_week'] = ts.strftime('%A')
+
+        # Look up user segment (mock - would query cache/DB in production)
+        event['user_segment'] = self._get_user_segment(event['user_id'])
+
+        return event
+
+    def _get_user_segment(self, user_id):
+        """Get user segment from cache or database"""
+        # In production, this would query Redis cache or database
+        # For demo, return mock segment
+        segments = ['premium', 'standard', 'free']
+        return segments[hash(user_id) % len(segments)]
+
+    def transform_event(self, event):
+        """Apply business transformations"""
+
+        # Standardize event structure
+        transformed = {
+            'event_id': event['event_id'],
+            'event_type': event['event_type'],
+            'user_id': event['user_id'],
+            'timestamp': event['timestamp'],
+            'event_date': event['event_date'],
+            'user_segment': event['user_segment'],
+            'properties': {}
+        }
+
+        # Event-specific transformations
+        if event['event_type'] == 'purchase':
+            transformed['properties'] = {
+                'amount': float(event.get('amount', 0)),
+                'currency': event.get('currency', 'USD'),
+                'product_id': event.get('product_id'),
+                'quantity': int(event.get('quantity', 1))
+            }
+        elif event['event_type'] == 'page_view':
+            transformed['properties'] = {
+                'page_url': event.get('page_url'),
+                'referrer': event.get('referrer'),
+                'session_id': event.get('session_id')
+            }
+
+        return transformed
+
+    def process_batch(self):
+        """Process accumulated batch"""
+        if not self.batch_buffer:
+            return
+
+        try:
+            cursor = self.db_connection.cursor()
+
+            # Batch insert to PostgreSQL
+            insert_query = """
+                INSERT INTO events (
+                    event_id, event_type, user_id, timestamp,
+                    event_date, user_segment, properties
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (event_id) DO UPDATE
+                SET properties = EXCLUDED.properties
+            """
+
+            values = [
+                (
+                    e['event_id'],
+                    e['event_type'],
+                    e['user_id'],
+                    e['timestamp'],
+                    e['event_date'],
+                    e['user_segment'],
+                    json.dumps(e['properties'])
+                )
+                for e in self.batch_buffer
+            ]
+
+            execute_batch(cursor, insert_query, values)
+            self.db_connection.commit()
+            cursor.close()
+
+            logging.info(f"Processed batch of {len(self.batch_buffer)} events")
+
+            # Clear buffer
+            self.batch_buffer = []
+
+        except Exception as e:
+            logging.error(f"Error processing batch: {e}")
+            self.db_connection.rollback()
+            raise
+
+    def run(self):
+        """Main processing loop"""
+        logging.info("Starting stream processing...")
+
+        try:
+            for message in self.consumer:
+                try:
+                    event = message.value
+
+                    # Validate
+                    is_valid, error = self.validate_event(event)
+                    if not is_valid:
+                        logging.warning(f"Invalid event: {error}")
+                        # Send to dead letter queue
+                        self.producer.send('dead-letter-queue', value={
+                            'original_event': event,
+                            'error': error,
+                            'timestamp': datetime.utcnow().isoformat()
+                        })
+                        continue
+
+                    # Enrich
+                    enriched_event = self.enrich_event(event)
+
+                    # Transform
+                    transformed_event = self.transform_event(enriched_event)
+
+                    # Add to batch buffer
+                    self.batch_buffer.append(transformed_event)
+
+                    # Publish to processed events topic
+                    self.producer.send('processed-events', value=transformed_event)
+
+                    # Process batch if size reached
+                    if len(self.batch_buffer) >= self.batch_size:
+                        self.process_batch()
+
+                except Exception as e:
+                    logging.error(f"Error processing event: {e}")
+                    continue
+
+        except KeyboardInterrupt:
+            logging.info("Shutting down...")
+        finally:
+            # Process remaining events
+            if self.batch_buffer:
+                self.process_batch()
+
+            self.cleanup()
+
+    def cleanup(self):
+        """Cleanup resources"""
+        if self.consumer:
+            self.consumer.close()
+        if self.producer:
+            self.producer.flush()
+            self.producer.close()
+        if self.db_connection:
+            self.db_connection.close()
+
+        logging.info("Cleanup completed")
+
+# Usage
+if __name__ == '__main__':
+    config = {
+        'kafka_brokers': ['localhost:9092'],
+        'db_host': 'localhost',
+        'db_name': 'events_db',
+        'db_user': 'etl_user',
+        'db_password': 'password'
+    }
+
+    processor = StreamETLProcessor(config)
+    processor.initialize()
+    processor.run()
+```
+
+## 3. Cloud Data Lake ETL (AWS)
+
+### Architecture
+
+```mermaid
+graph TB
+    subgraph Sources["Data Sources"]
+        S1[Application Logs]
+        S2[Database Exports]
+        S3[API Data]
+    end
+
+    subgraph Landing["S3 Landing Zone"]
+        L1[s3://bucket/raw/]
+    end
+
+    subgraph Processing["AWS Glue ETL"]
+        G1[Glue Crawler]
+        G2[Glue Job]
+        G3[Data Catalog]
+    end
+
+    subgraph Lake["S3 Data Lake"]
+        DL1[Bronze Layer<br/>Parquet]
+        DL2[Silver Layer<br/>Partitioned]
+        DL3[Gold Layer<br/>Aggregated]
+    end
+
+    subgraph Query["Query Engines"]
+        Q1[Athena]
+        Q2[Redshift Spectrum]
+        Q3[EMR]
+    end
+
+    S1 & S2 & S3 --> L1
+    L1 --> G1
+    G1 --> G3
+    G3 --> G2
+    G2 --> DL1
+    DL1 --> DL2
+    DL2 --> DL3
+    DL3 --> Q1 & Q2 & Q3
+
+    style Processing fill:#ff9900,color:#000,stroke:#cc7a00,stroke-width:2px
+```
+
+### AWS Glue ETL Job
+
+```python
+import sys
+from awsglue.transforms import *
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from pyspark.sql.functions import *
+from pyspark.sql.types import *
+from datetime import datetime
+
+# Get job parameters
+args = getResolvedOptions(sys.argv, [
+    'JOB_NAME',
+    'source_bucket',
+    'target_bucket',
+    'execution_date'
+])
+
+# Initialize contexts
+sc = SparkContext()
+glueContext = GlueContext(sc)
+spark = glueContext.spark_session
+job = Job(glueContext)
+job.init(args['JOB_NAME'], args)
+
+# Configuration
+SOURCE_BUCKET = args['source_bucket']
+TARGET_BUCKET = args['target_bucket']
+EXECUTION_DATE = args['execution_date']
+
+print(f"Starting ETL job for date: {EXECUTION_DATE}")
+
+# BRONZE LAYER: Raw data ingestion
+def ingest_raw_data():
+    """Ingest raw JSON logs from S3"""
+
+    source_path = f"s3://{SOURCE_BUCKET}/raw/logs/{EXECUTION_DATE}/*.json"
+
+    # Read JSON with schema inference
+    df_raw = spark.read.json(source_path)
+
+    print(f"Read {df_raw.count()} raw records")
+
+    # Add metadata columns
+    df_bronze = df_raw \
+        .withColumn("ingestion_timestamp", current_timestamp()) \
+        .withColumn("source_file", input_file_name()) \
+        .withColumn("execution_date", lit(EXECUTION_DATE))
+
+    # Write to Bronze layer (Parquet, no partitioning)
+    bronze_path = f"s3://{TARGET_BUCKET}/bronze/logs/"
+
+    df_bronze.write \
+        .mode("append") \
+        .parquet(bronze_path)
+
+    print(f"Written to Bronze layer: {bronze_path}")
+
+    return df_bronze
+
+# SILVER LAYER: Cleaned and validated data
+def process_silver_layer(df_bronze):
+    """Clean, validate, and structure data"""
+
+    # Define schema for structured data
+    schema = StructType([
+        StructField("event_id", StringType(), False),
+        StructField("user_id", StringType(), False),
+        StructField("event_type", StringType(), False),
+        StructField("timestamp", TimestampType(), False),
+        StructField("session_id", StringType(), True),
+        StructField("properties", MapType(StringType(), StringType()), True)
+    ])
+
+    # Data quality transformations
+    df_silver = df_bronze \
+        .filter(col("event_id").isNotNull()) \
+        .filter(col("user_id").isNotNull()) \
+        .filter(col("timestamp").isNotNull()) \
+        .dropDuplicates(["event_id"]) \
+        .withColumn("event_date", to_date(col("timestamp"))) \
+        .withColumn("event_hour", hour(col("timestamp"))) \
+        .withColumn("year", year(col("timestamp"))) \
+        .withColumn("month", month(col("timestamp"))) \
+        .withColumn("day", dayofmonth(col("timestamp")))
+
+    # Standardize event types
+    event_type_mapping = {
+        "pg_view": "page_view",
+        "btn_click": "click",
+        "purchase_complete": "purchase"
+    }
+
+    mapping_expr = create_map([lit(x) for x in sum(event_type_mapping.items(), ())])
+    df_silver = df_silver.withColumn(
+        "event_type_standardized",
+        when(col("event_type").isin(list(event_type_mapping.keys())),
+             mapping_expr[col("event_type")]
+        ).otherwise(col("event_type"))
+    )
+
+    # Write to Silver layer (Partitioned by year/month/day)
+    silver_path = f"s3://{TARGET_BUCKET}/silver/events/"
+
+    df_silver.write \
+        .mode("append") \
+        .partitionBy("year", "month", "day") \
+        .parquet(silver_path)
+
+    print(f"Written to Silver layer: {silver_path}")
+
+    # Update Glue Data Catalog
+    silver_database = "silver_db"
+    silver_table = "events"
+
+    df_silver.write \
+        .mode("append") \
+        .format("parquet") \
+        .option("path", silver_path) \
+        .saveAsTable(f"{silver_database}.{silver_table}")
+
+    return df_silver
+
+# GOLD LAYER: Business aggregates
+def create_gold_aggregates(df_silver):
+    """Create business-level aggregates"""
+
+    # Daily user activity summary
+    df_user_daily = df_silver.groupBy(
+        "user_id",
+        "event_date"
+    ).agg(
+        count("*").alias("total_events"),
+        countDistinct("session_id").alias("sessions"),
+        sum(when(col("event_type_standardized") == "page_view", 1).otherwise(0)).alias("page_views"),
+        sum(when(col("event_type_standardized") == "click", 1).otherwise(0)).alias("clicks"),
+        sum(when(col("event_type_standardized") == "purchase", 1).otherwise(0)).alias("purchases")
+    )
+
+    # Add derived metrics
+    df_user_daily = df_user_daily \
+        .withColumn("events_per_session",
+                    round(col("total_events") / col("sessions"), 2)) \
+        .withColumn("click_through_rate",
+                    round(col("clicks") / col("page_views"), 4))
+
+    # Write to Gold layer
+    gold_path = f"s3://{TARGET_BUCKET}/gold/user_daily_activity/"
+
+    df_user_daily.write \
+        .mode("overwrite") \
+        .partitionBy("event_date") \
+        .parquet(gold_path)
+
+    print(f"Written to Gold layer: {gold_path}")
+
+    # Event type summary
+    df_event_summary = df_silver.groupBy(
+        "event_type_standardized",
+        "event_date"
+    ).agg(
+        count("*").alias("event_count"),
+        countDistinct("user_id").alias("unique_users")
+    )
+
+    gold_summary_path = f"s3://{TARGET_BUCKET}/gold/event_summary/"
+
+    df_event_summary.write \
+        .mode("overwrite") \
+        .partitionBy("event_date") \
+        .parquet(gold_summary_path)
+
+    return df_user_daily, df_event_summary
+
+# Data quality checks
+def run_quality_checks(df, layer_name):
+    """Run data quality validations"""
+
+    total_count = df.count()
+
+    # Check for nulls in key columns
+    null_checks = {}
+    key_columns = ["event_id", "user_id", "timestamp"]
+
+    for col_name in key_columns:
+        null_count = df.filter(col(col_name).isNull()).count()
+        null_checks[col_name] = null_count
+
+    # Check for duplicates
+    duplicate_count = df.count() - df.dropDuplicates(["event_id"]).count()
+
+    # Log quality metrics
+    quality_metrics = {
+        "layer": layer_name,
+        "total_records": total_count,
+        "null_checks": null_checks,
+        "duplicates": duplicate_count,
+        "execution_date": EXECUTION_DATE,
+        "check_timestamp": str(datetime.now())
+    }
+
+    print(f"Quality check results: {quality_metrics}")
+
+    # Write quality metrics to S3
+    quality_df = spark.createDataFrame([quality_metrics])
+    quality_path = f"s3://{TARGET_BUCKET}/quality_metrics/{layer_name}/{EXECUTION_DATE}/"
+
+    quality_df.write \
+        .mode("append") \
+        .json(quality_path)
+
+    return quality_metrics
+
+# Main execution flow
+try:
+    # Bronze layer
+    print("=== BRONZE LAYER ===")
+    df_bronze = ingest_raw_data()
+    run_quality_checks(df_bronze, "bronze")
+
+    # Silver layer
+    print("=== SILVER LAYER ===")
+    df_silver = process_silver_layer(df_bronze)
+    run_quality_checks(df_silver, "silver")
+
+    # Gold layer
+    print("=== GOLD LAYER ===")
+    df_user_daily, df_event_summary = create_gold_aggregates(df_silver)
+    run_quality_checks(df_user_daily, "gold_user_daily")
+
+    print("ETL job completed successfully")
+
+except Exception as e:
+    print(f"ETL job failed: {str(e)}")
+    raise
+
+finally:
+    job.commit()
+```
+
+## Summary
+
+These implementation examples demonstrate:
+
+1. **Batch ETL** with Apache Airflow for enterprise data warehousing
+2. **Streaming ETL** with Kafka for real-time event processing
+3. **Cloud ETL** with AWS Glue for data lake architectures
+
+Each example includes:
+- Complete, production-ready code
+- Data quality checks
+- Error handling
+- Monitoring and logging
+- Scalability considerations
+- Best practices implementation
+
+You can adapt these patterns to your specific technology stack and business requirements.
